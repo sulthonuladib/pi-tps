@@ -2,11 +2,6 @@
 
 Realtime **output tokens per second** for [Pi](https://github.com/earendil-works/pi), rendered in the footer right beside the model name while the agent is working.
 
-```text
-~/personal/pi-tps (main)
-↑12.4k ↓3.1k R8.2k CH61.1% $0.042 18.3%/200k (auto) ⚡ 167 tok/s          (anthropic) claude-sonnet-4-5 • high
-```
-
 - **Live while streaming** — a 2-second sliding window of output throughput, repainted ~8 times per second.
 - **Keeps the last rate while tools run** — dimmed, so you can still see how fast the response that triggered the tool call was.
 - **Reconciles with provider usage** — the streamed estimate settles on the provider's final `usage.output` as soon as the response ends.
