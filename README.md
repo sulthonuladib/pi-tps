@@ -13,6 +13,16 @@ Realtime **output tokens per second** for [Pi](https://github.com/earendil-works
 - **Gone when idle** — no extra line, no stale numbers.
 - **`/tps`** — toggle the readout; turning it off restores Pi's built-in footer exactly.
 
+## Demo
+
+Recorded from a real Pi session with `deepseek-flash`. The clip jumps between the parts where throughput is actually moving, so every second shows the readout change:
+
+[![pi-tps footer demo](assets/demo.gif)](assets/demo.mp4)
+
+[Higher-quality MP4](assets/demo.mp4) · [still frame](assets/screenshot.png)
+
+![pi-tps in a live Pi session](assets/screenshot.png)
+
 ## Install
 
 ### As a Pi package (recommended)
