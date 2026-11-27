@@ -1,0 +1,52 @@
+{
+  "name": "pi-tps",
+  "version": "0.1.0",
+  "description": "Pi extension that shows a realtime output tokens/second readout in the footer, right beside the model name.",
+  "type": "module",
+  "license": "MIT",
+  "author": "sulthonuladib",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sulthonuladib/pi-tps.git"
+  },
+  "homepage": "https://github.com/sulthonuladib/pi-tps#readme",
+  "bugs": {
+    "url": "https://github.com/sulthonuladib/pi-tps/issues"
+  },
+  "keywords": [
+    "pi",
+    "pi-extension",
+    "pi-package",
+    "tps",
+    "tokens-per-second",
+    "throughput",
+    "effect"
+  ],
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "check": "bun run typecheck && bun test"
+  },
+  "dependencies": {
+    "effect": "^3.22.5"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "^1.6.1",
+    "@earendil-works/pi-ai": "^1.6.1",
+    "@earendil-works/pi-coding-agent": "^1.6.1",
+    "@earendil-works/pi-tui": "^1.6.1",
+    "@types/bun": "^1.2.0",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.3"
+  }
+}
