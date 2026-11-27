@@ -23,7 +23,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { type Component, type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
-import { formatRate } from "./rate.ts";
+import { formatRate, formatTtft } from "./rate.ts";
 import type { TpsReading } from "./tps.ts";
 
 export interface UsageTotals {
@@ -38,6 +38,15 @@ export interface FooterStats {
 	totals: UsageTotals;
 	latestCacheHitRate: number | undefined;
 }
+
+/** A shorter strip than this says less than the columns it costs. */
+const MIN_STRIP_COLUMNS = 3;
+
+/** Gap kept between both halves of the stats line. */
+const MIN_PADDING_COLUMNS = 2;
+
+/** One separator space plus that gap: the room the segment may not take. */
+const SEGMENT_RESERVE_COLUMNS = 1 + MIN_PADDING_COLUMNS;
 
 export interface TpsFooterOptions {
 	theme: Theme;
@@ -122,21 +131,150 @@ export function computeFooterStats(entries: readonly SessionEntry[]): FooterStat
 }
 
 /**
+ * Ordered layouts for the segment, most informative first.
+ *
+ * The list is ordered from widest to narrowest, and each entry is strictly narrower
+ * than the one before, so "first that fits" really is "most detail that fits" — no
+ * sort, and no room to trade four strip columns for one extra field:
+ *
+ *   with a strip:  full layout with the tail, then the same strip without it, then
+ *                  the strip one column shorter at a time, then the bare number
+ *   without:       the label, then the number, then the compact `⚡42`
+ *
+ * The tail therefore only ever appears alongside the full strip, which is what
+ * keeps the trend from growing as the line narrows. The label is the thing that
+ * says which of the two numbers a reading is, so it outlives the trend; only the
+ * compact form, which drops the space and the label together, comes after it.
+ * Building both phases from one ladder keeps the two states from drifting apart.
+ */
+function layouts(parts: {
+	mark: string;
+	number: string;
+	compact: string;
+	label?: string;
+	strip?: string;
+	tail?: string;
+}): string[] {
+	const head = `${parts.mark} ${parts.number}`;
+	const labelled = parts.label === undefined ? head : `${head} ${parts.label}`;
+	const out: string[] = [];
+	if (parts.strip === undefined) {
+		if (parts.tail !== undefined) out.push(`${labelled} ${parts.tail}`);
+	} else {
+		const widest = visibleWidth(parts.strip);
+		if (parts.tail !== undefined) out.push(`${labelled} ${parts.strip} ${parts.tail}`);
+		// Shorten the strip before dropping it: a trimmed trend beats no trend.
+		for (let columns = widest; columns >= MIN_STRIP_COLUMNS; columns--) {
+			out.push(`${labelled} ${parts.strip.slice(-columns)}`);
+		}
+		// A strip that short is not trimmed, but a response that has only produced one
+		// or two buckets still shows them whole — during its first second, dropping the
+		// strip would hide the only trend there is.
+		if (widest < MIN_STRIP_COLUMNS) out.push(`${labelled} ${parts.strip}`);
+	}
+	out.push(labelled, head, parts.compact);
+	return out;
+}
+
+/** The most informative layout that fits, or `undefined` if none does. */
+function widestFitting(candidates: readonly string[], budget: number): string | undefined {
+	return candidates.find((candidate) => visibleWidth(candidate) <= budget);
+}
+
+/**
  * The TPS segment shown left of the model name.
  *
- * - streaming with tokens: accent-colored live rate
- * - streaming before the first token: dim ellipsis
- * - executing tools / between turns: dim rate of the last completed response
- * - idle: nothing (the whole footer status is hidden anyway)
+ * The segment degrades and then omits itself as `budget` shrinks; it never
+ * steals room from the session totals or the context percentage, because those
+ * are trust-once values while this one changes every second.
+ *
+ * - `pending` — dim wait counter until the first token arrives
+ * - `live` — accent, measured from the first token, with a raw-bucket sparkline
+ * - `last` — dim, frozen: the finished response's average, its strip and its TTFT.
+ *   Same `⚡` as the live state, so the label (`tok/s avg` instead of `tok/s`) has to
+ *   be the thing that distinguishes them — which is why the label outlives the strip.
+ *
+ * The number is not padded: `formatRate` already gives three or four columns, and the
+ * stats line is left-aligned against a right-aligned model name, so a one-column
+ * change only moves the gap between the two halves — never the text. Padding to four
+ * would cost a double space for every three-digit rate, which is the common case.
  */
-export function formatTpsSegment(reading: TpsReading, theme: Theme): string | undefined {
-	if (!reading.active) return undefined;
-	if (reading.streaming) {
-		if (reading.tps === undefined) return theme.fg("dim", "⚡ …");
-		return theme.fg("accent", `⚡ ${formatRate(reading.tps)} tok/s`);
+export function formatTpsSegment(
+	reading: TpsReading,
+	theme: Theme,
+	budget: number = Number.POSITIVE_INFINITY,
+): string | undefined {
+	if (reading.phase === "idle") return undefined;
+
+	/** Live readings are accent-colored; everything else is dim. */
+	const paint = (text: string | undefined): string | undefined =>
+		text === undefined ? undefined : theme.fg(reading.phase === "live" ? "accent" : "dim", text);
+
+	/** The tail while a response is being waited for: whole seconds, and none at `0s`. */
+	const waitTail = (): string | undefined => {
+		const seconds = Math.floor((reading.waitMs ?? 0) / 1000);
+		return seconds >= 1 ? `${seconds}s` : undefined;
+	};
+
+	/**
+	 * Nothing measured yet. Show the previous response's settled rate if there is one:
+	 * dots say nothing, and `avg` already tells the reader it is not live.
+	 */
+	if (reading.tps === undefined) {
+		if (reading.phase === "last") return undefined; // nothing was ever measured
+		if (reading.lastTps !== undefined) {
+			const number = formatRate(reading.lastTps);
+			return paint(
+				widestFitting(
+					layouts({
+						mark: "⚡",
+						number,
+						compact: `⚡${Math.round(reading.lastTps)}`,
+						label: "tok/s avg",
+						strip: undefined,
+						tail: reading.phase === "pending" ? waitTail() : undefined,
+					}),
+					budget,
+				),
+			);
+		}
+		// Truly nothing yet: the first wait of a session.
+		const placeholder =
+			reading.phase === "pending" ? [`⚡ … ${waitTail()}`, "⚡ …"] : ["⚡ …"];
+		return paint(widestFitting(placeholder, budget));
 	}
-	if (reading.tps === undefined) return undefined;
-	return theme.fg("dim", `⚡ ${formatRate(reading.tps)} tok/s`);
+
+	const rate = reading.tps;
+
+	const number = formatRate(rate);
+	// One mark for the feature, both live and settled: the label and the dim color say
+	// which of the two the number is.
+	const compact = `⚡${Math.round(rate)}`;
+
+	if (reading.phase === "live") {
+		return paint(
+			widestFitting(
+				layouts({ mark: "⚡", number, compact, label: "tok/s", strip: reading.spark }),
+				budget,
+			),
+		);
+	}
+
+	// Finished response: the same unit with `avg` appended, so a settled number reads as
+	// a rate that is no longer moving rather than as a different measurement.
+	return paint(
+		widestFitting(
+			layouts({
+				mark: "⚡",
+				number,
+				compact,
+				label: "tok/s avg",
+				strip: reading.spark,
+				tail: formatTtft(reading.ttftMs),
+			}),
+			budget,
+		),
+	);
 }
 
 /** Sanitize status text for single-line display, matching the built-in footer. */
@@ -207,27 +345,7 @@ export function createTpsFooter(options: TpsFooterOptions): Component & { dispos
 						: contextPercentDisplay;
 			statsParts.push(contextPercentStr);
 
-			// The new segment: live tokens/second, immediately left of the model name.
-			// Reserve room for it when space is tight so the feature does not get
-			// truncated away first on narrow terminals.
-			const tps = formatTpsSegment(options.rate(), theme);
-			let statsLeft = statsParts.join(" ");
-			if (tps) {
-				const tpsWidth = visibleWidth(tps);
-				const available = width - tpsWidth - 1;
-				if (visibleWidth(statsLeft) > available) {
-					statsLeft =
-						available > 3 ? truncateToWidth(statsLeft, available, "…") : "";
-				}
-				statsLeft = statsLeft ? `${statsLeft} ${tps}` : tps;
-			}
-			let statsLeftWidth = visibleWidth(statsLeft);
-			if (statsLeftWidth > width) {
-				statsLeft = truncateToWidth(statsLeft, width, "...");
-				statsLeftWidth = visibleWidth(statsLeft);
-			}
-
-			const minPadding = 2;
+			const minPadding = MIN_PADDING_COLUMNS;
 			const modelName = model?.id || "no-model";
 			let rightSideWithoutProvider = modelName;
 			if (model?.reasoning) {
@@ -236,6 +354,23 @@ export function createTpsFooter(options: TpsFooterOptions): Component & { dispos
 					thinkingLevel === "off"
 						? `${modelName} • thinking off`
 						: `${modelName} • ${thinkingLevel}`;
+			}
+
+			// The extra segment: throughput, immediately left of the model name.
+			// It gets whatever room is left over — it degrades and then omits itself,
+			// and never truncates the totals or the context percentage.
+			let statsLeft = statsParts.join(" ");
+			const tpsBudget =
+				width -
+				visibleWidth(statsLeft) -
+				visibleWidth(rightSideWithoutProvider) -
+				SEGMENT_RESERVE_COLUMNS;
+			const tps = formatTpsSegment(options.rate(), theme, tpsBudget);
+			if (tps) statsLeft = `${statsLeft} ${tps}`;
+			let statsLeftWidth = visibleWidth(statsLeft);
+			if (statsLeftWidth > width) {
+				statsLeft = truncateToWidth(statsLeft, width, "...");
+				statsLeftWidth = visibleWidth(statsLeft);
 			}
 
 			let rightSide = rightSideWithoutProvider;

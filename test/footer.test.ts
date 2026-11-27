@@ -15,7 +15,25 @@ import {
 	formatTokens,
 	formatTpsSegment,
 } from "../src/footer.ts";
-import type { TpsReading } from "../src/tps.ts";
+import { IDLE_READING, type TpsReading } from "../src/tps.ts";
+
+/** A streaming reading with sensible defaults. */
+export function liveReading(over: Partial<TpsReading> = {}): TpsReading {
+	return {
+		phase: "live",
+		active: true,
+		tokens: 500,
+		elapsedMs: 10_000,
+		tps: 42.34,
+		lastTps: undefined,
+		history: [],
+		partial: undefined,
+		spark: undefined,
+		ttftMs: undefined,
+		waitMs: undefined,
+		...over,
+	};
+}
 
 const theme = {
 	fg: (_color: string, text: string) => text,
@@ -131,43 +149,162 @@ describe("computeFooterStats", () => {
 });
 
 describe("formatTpsSegment", () => {
-	test("shows a live accent rate while streaming", () => {
+	test("shows dots only while there is nothing to show", () => {
+		// First wait of a session: no previous rate exists yet.
 		expect(
-			formatTpsSegment({ active: true, streaming: true, tokens: 100, elapsedMs: 1_000, tps: 42.34 }, theme),
-		).toBe("⚡ 42.3 tok/s");
+			formatTpsSegment(liveReading({ phase: "pending", tps: undefined, waitMs: 1_800 }), theme),
+		).toBe("⚡ … 1s");
 	});
 
-	test("shows an ellipsis while waiting for the first token", () => {
+	test("shows the previous rate instead of dots while the next one waits", () => {
 		expect(
-			formatTpsSegment({ active: true, streaming: true, tokens: 0, elapsedMs: 0, tps: undefined }, theme),
-		).toBe("⚡ …");
+			formatTpsSegment(
+				liveReading({ phase: "pending", tps: undefined, lastTps: 95.14, waitMs: 2_400 }),
+				theme,
+			),
+		).toBe("⚡ 95.1 tok/s avg 2s");
+		// Between turns, the same fallback without a clock.
+		expect(
+			formatTpsSegment(
+				liveReading({ phase: "live", tps: undefined, lastTps: 95.14, spark: undefined }),
+				theme,
+			),
+		).toBe("⚡ 95.1 tok/s avg");
 	});
 
-	test("keeps the last rate while tools run", () => {
-		expect(
-			formatTpsSegment({ active: true, streaming: false, tokens: 100, elapsedMs: 1_000, tps: 10 }, theme),
-		).toBe("⚡ 10.0 tok/s");
+	test("keeps exactly one space after the lightning at every width", () => {
+		expect(formatTpsSegment(liveReading({ tps: 9.94 }), theme)).toBe("⚡ 9.9 tok/s");
+		expect(formatTpsSegment(liveReading({ tps: 42.34 }), theme)).toBe("⚡ 42.3 tok/s");
+		expect(formatTpsSegment(liveReading({ tps: 100.2 }), theme)).toBe("⚡ 100 tok/s");
+		expect(formatTpsSegment(liveReading({ tps: 9_999 }), theme)).toBe("⚡ 9999 tok/s");
+		// No padding, no double space.
+		for (const tps of [1, 9.94, 42.34, 100.2, 121.6, 999, 1000]) {
+			expect(formatTpsSegment(liveReading({ tps }), theme)).toMatch(/^⚡ \S/);
+		}
 	});
 
-	test("hides itself when idle", () => {
+	test("labels a finished response as an average and appends its TTFT", () => {
 		expect(
-			formatTpsSegment({ active: false, streaming: false, tokens: 0, elapsedMs: 0, tps: 12 }, theme),
+			formatTpsSegment(
+				liveReading({
+					phase: "last",
+					active: false,
+					tps: 42.34,
+					history: [40, 44],
+					spark: "▂▄▅▇█▆▅▄",
+					ttftMs: 640,
+				}),
+				theme,
+			),
+		).toBe("⚡ 42.3 tok/s avg ▂▄▅▇█▆▅▄ 0.6s");
+	});
+
+	test("degrades in the documented order as the budget shrinks", () => {
+		const streaming = liveReading({ tps: 42.34, spark: "▂▄▅▇█▆▅▄" });
+		const at = (budget: number) => formatTpsSegment(streaming, theme, budget);
+
+		// Room enough: the full layout.
+		expect(at(40)).toBe("⚡ 42.3 tok/s ▂▄▅▇█▆▅▄");
+		// Then the strip shortens rather than vanishing.
+		const columns = (text: string) => [...text].filter((ch) => "▁▂▃▄▅▆▇█".includes(ch)).length;
+		expect(columns(at(40)!)).toBe(8);
+		expect(columns(at(20)!)).toBe(6);
+		expect(at(20)).toContain("tok/s");
+		expect(at(16)).toBe("⚡ 42.3 tok/s");
+		// Then the label goes, then the spacing, then the segment itself.
+		expect(at(12)).toBe("⚡ 42.3");
+		expect(at(7)).toBe("⚡ 42.3");
+		expect(at(5)).toBe("⚡42");
+		expect(at(3)).toBeUndefined();
+	});
+
+	test("never draws wider than its budget, and detail grows with it", () => {
+		const stripColumns = (text: string) =>
+			[...text].filter((ch) => "▁▂▃▄▅▆▇█".includes(ch)).length;
+		const readings = [
+			liveReading({ tps: 42.34, spark: "▂▄▅▇█▆▅▄" }),
+			liveReading({ tps: 7.5 }),
+			liveReading({ phase: "last", active: false, tps: 42.34, spark: "▂▄▅▇█▆▅▄", ttftMs: 640 }),
+			liveReading({ phase: "pending", waitMs: 12_900 }),
+		];
+
+		for (const reading of readings) {
+			let previous = -1;
+			for (let budget = 0; budget <= 34; budget++) {
+				const segment = formatTpsSegment(reading, theme, budget);
+				if (segment === undefined) continue;
+				expect(visibleWidth(segment)).toBeLessThanOrEqual(budget);
+				// More room must never mean less information: the strip can only grow.
+				const detail = stripColumns(segment);
+				expect(detail).toBeGreaterThanOrEqual(previous);
+				previous = detail;
+			}
+		}
+
+		// Lower bounds, so this cannot pass by rendering nothing at all.
+		const settled = liveReading({
+			phase: "last",
+			active: false,
+			tps: 42.34,
+			spark: "▂▄▅▇█▆▅▄",
+			ttftMs: 640,
+		});
+		expect(stripColumns(formatTpsSegment(settled, theme, 26)!)).toBe(8);
+		expect(formatTpsSegment(settled, theme, 26)).not.toContain("0.6s");
+		expect(formatTpsSegment(settled, theme, 31)).toContain("0.6s");
+	});
+
+	test("keeps the label longer than the strip", () => {
+		const reading = liveReading({ tps: 42.34, spark: "▂▄▅▇█▆▅▄" });
+		const segment = formatTpsSegment(reading, theme, visibleWidth("⚡ 42.3 tok/s"))!;
+		expect(segment).toContain("tok/s");
+		expect(segment).not.toContain("▂");
+	});
+
+	test("shows a strip that is genuinely only one or two buckets long", () => {
+		// During a response's first second the strip is that short; it is dropped when
+		// trimming, not when it is simply all the response has produced.
+		expect(formatTpsSegment(liveReading({ tps: 42.34, spark: "▂▄" }), theme)).toBe(
+			"⚡ 42.3 tok/s ▂▄",
+		);
+	});
+
+	test("keeps the label instead of a trend that no longer fits", () => {
+		// The label is what separates a live number from a finished one, so the
+		// strip is the first thing to go.
+		const reading = liveReading({ tps: 42.34, spark: "▂▄▅▇█▆▅▄" });
+		expect(formatTpsSegment(reading, theme, visibleWidth("⚡ 42.3 tok/s"))).toBe(
+			"⚡ 42.3 tok/s",
+		);
+	});
+
+	test("keeps the unit when there is no strip to show", () => {
+		const reading = liveReading({ tps: 42.34 });
+		expect(formatTpsSegment(reading, theme)).toBe("⚡ 42.3 tok/s");
+		expect(formatTpsSegment(reading, theme, visibleWidth("⚡ 42.3 tok/s"))).toBe(
+			"⚡ 42.3 tok/s",
+		);
+		expect(formatTpsSegment(reading, theme, visibleWidth("⚡ 42.3"))).toBe("⚡ 42.3");
+	});
+
+	test("shows nothing for a finished response with no measurable rate", () => {
+		expect(
+			formatTpsSegment(liveReading({ phase: "last", active: false, tps: undefined }), theme),
 		).toBeUndefined();
-		expect(
-			formatTpsSegment({ active: true, streaming: false, tokens: 0, elapsedMs: 0, tps: undefined }, theme),
-		).toBeUndefined();
+	});
+
+	test("hides itself while idle", () => {
+		expect(formatTpsSegment(IDLE_READING, theme)).toBeUndefined();
+	});
+
+	test("keeps the placeholder between the first token and the first step", () => {
+		expect(formatTpsSegment(liveReading({ tps: undefined }), theme)).toBe("⚡ …");
 	});
 });
 
 describe("createTpsFooter", () => {
 	test("renders the default stats line with TPS immediately left of the model", () => {
-		const footer = makeFooter({
-			active: true,
-			streaming: true,
-			tokens: 500,
-			elapsedMs: 10_000,
-			tps: 42.34,
-		});
+		const footer = makeFooter(liveReading({ tps: 42.34, spark: "▂▄▅▇█▆▅▄" }));
 		const lines = footer.render(120);
 		const statsLine = lines[1]!;
 
@@ -184,30 +321,26 @@ describe("createTpsFooter", () => {
 	});
 
 	test("renders the pwd line with branch and session name", () => {
-		const footer = makeFooter({
-			active: true,
-			streaming: false,
-			tokens: 100,
-			elapsedMs: 1_000,
-			tps: 10,
-		});
+		const footer = makeFooter(liveReading({ tokens: 100, elapsedMs: 1_000, tps: 10 }));
 		const lines = footer.render(120);
 		expect(lines[0]).toContain("~/project (main) • tps demo");
 		footer.dispose();
 	});
 
-	test("hides the TPS segment when idle but keeps the built-in footer data", () => {
-		const footer = makeFooter({
-			active: false,
-			streaming: false,
-			tokens: 0,
-			elapsedMs: 0,
-			tps: 12,
-		});
-		const lines = footer.render(120);
-		expect(lines[1]).not.toContain("tok/s");
-		expect(lines[1]).toContain("claude-sonnet-4-5");
-		footer.dispose();
+	test("keeps the finished readout after settling but drops the live one", () => {
+		const settled = makeFooter(
+			liveReading({ phase: "last", active: false, tps: 12, spark: "▄▅▆▇" }),
+		);
+		const settledLine = settled.render(120)[1]!;
+		expect(settledLine).toContain("⚡ 12.0 tok/s avg ▄▅▆▇");
+		settled.dispose();
+
+		// The same rate while live is labeled as a rate, not an average.
+		const live = makeFooter(liveReading({ tps: 12, spark: "▄▅▆▇" }));
+		const liveLine = live.render(120)[1]!;
+		expect(liveLine).toContain("⚡ 12.0 tok/s ▄▅▆▇");
+		expect(liveLine).not.toContain("avg");
+		live.dispose();
 	});
 
 	test("keeps extension statuses on their own line", () => {
@@ -215,10 +348,7 @@ describe("createTpsFooter", () => {
 			["z", "second"],
 			["a", "first\nline"],
 		]);
-		const footer = makeFooter(
-			{ active: true, streaming: true, tokens: 10, elapsedMs: 100, tps: 100 },
-			statuses,
-		);
+		const footer = makeFooter(liveReading({ tps: 100 }), statuses);
 		const lines = footer.render(120);
 		expect(lines).toHaveLength(3);
 		expect(lines[2]).toBe("first line second");
@@ -226,19 +356,17 @@ describe("createTpsFooter", () => {
 	});
 
 	test("truncates to the given width", () => {
-		const footer = makeFooter({
-			active: true,
-			streaming: true,
-			tokens: 10,
-			elapsedMs: 100,
-			tps: 100,
-		});
+		const footer = makeFooter(liveReading({ tps: 100 }));
 		const lines = footer.render(40);
 		for (const line of lines) {
 			expect(visibleWidth(line)).toBeLessThanOrEqual(40);
 		}
-		// The TPS segment survives truncation.
-		expect(lines[1]).toContain("⚡ 100 tok/s");
+		// No room: the segment omits itself rather than truncating the totals.
+		expect(lines[1]).not.toContain("⚡");
+		expect(lines[1]).toContain("20.0%");
+
+		// Given room, it appears.
+		expect(footer.render(120)[1]).toContain("⚡ 100 tok/s");
 		footer.dispose();
 	});
 });
